@@ -58,9 +58,11 @@ if test ! -e "${SETTINGS}"; then
   if confirm "Is your Tesla for the Chinese market?"; then
     API_HOST="https://owner-api.vn.cloud.tesla.cn"
     WSS_HOST="wss://streaming.vn.cloud.tesla.cn"
+    AUTH_HOST="https://auth.tesla.cn"
   else
     API_HOST="https://owner-api.teslamotors.com"
     WSS_HOST="wss://streaming.vn.teslamotors.com"
+    AUTH_HOST="https://auth.tesla.com"
   fi
   if confirm "Do you want to host TeslaMate on a public server?"; then
     prompt "Specify a domain name pointing to this server" && DOMAIN="${REPLY}"
@@ -86,12 +88,19 @@ TUNNEL=${TUNNEL-}
 # Changing following settings can damage the stack:
 TESLA_API_HOST=${API_HOST}
 TESLA_WSS_HOST=${WSS_HOST}
+TESLA_AUTH_HOST=${AUTH_HOST}
 ENCRYPTION_SECRET=$(rand 50)
 DATABASE_PASSWORD=$(rand 50)
 EOL
 
-# Read the config, configs generated earlier have no tunnel
+# Read the config, configs generated earlier have no tunnel or auth host
 fi; source "${SETTINGS}"; TUNNEL="${TUNNEL-}"
+TESLA_API_HOST="${TESLA_API_HOST:-https://owner-api.teslamotors.com}"
+TESLA_WSS_HOST="${TESLA_WSS_HOST:-wss://streaming.vn.teslamotors.com}"
+if test -z "${TESLA_AUTH_HOST-}"; then
+  TESLA_AUTH_HOST="https://auth.tesla.com"
+  test "${TESLA_API_HOST%/}" != "https://owner-api.vn.cloud.tesla.cn" || TESLA_AUTH_HOST="https://auth.tesla.cn"
+fi
 
 # Fail fast if an invalid or empty backup path was placed manually
 if { test -e "${DATABASE}" || test -L "${DATABASE}"; } && { test ! -f "${DATABASE}" || test ! -s "${DATABASE}"; }; then
@@ -153,6 +162,7 @@ services:${TUNNEL:+
       - TZ=${TIMEZONE}
       - TESLA_API_HOST=${TESLA_API_HOST}
       - TESLA_WSS_HOST=${TESLA_WSS_HOST}
+      - TESLA_AUTH_HOST=${TESLA_AUTH_HOST}
       - CHECK_ORIGIN=true
       - DISABLE_MQTT=true
     cap_drop:
