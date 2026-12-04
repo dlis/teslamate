@@ -97,6 +97,74 @@ function yaml_env() {
   printf "'%s=%s'" "${1}" "${v//$sq/$sq$sq}"
 }
 
+function env_val() {
+  local sq="'" bs='\'
+  if [[ "${1}" =~ ^[A-Za-z0-9._/:+=-]*$ ]]; then
+    printf '%s' "${1}"
+  else
+    printf "'%s'" "${1//$sq/$sq$bs$sq$sq}"
+  fi
+}
+
+function write_settings() {
+  cat >"${SETTINGS}.part" <<EOL
+# Following settings can be changed:
+TIMEZONE=$(env_val "${TIMEZONE}")
+DOMAIN=$(env_val "${DOMAIN}")
+# A token of a Cloudflare tunnel, when it is empty the ports 80 and 443 are published:
+TUNNEL=$(env_val "${TUNNEL}")
+# A Base32 TOTP secret (>= 128 bits), when it is empty 2FA is disabled:
+TOTP=$(env_val "${TOTP}")
+
+# Changing following settings can damage the stack:
+TESLA_API_HOST=$(env_val "${TESLA_API_HOST}")
+TESLA_WSS_HOST=$(env_val "${TESLA_WSS_HOST}")
+ENCRYPTION_SECRET=$(env_val "${ENCRYPTION_SECRET}")
+DATABASE_PASSWORD=$(env_val "${DATABASE_PASSWORD}")
+EOL
+  mv "${SETTINGS}.part" "${SETTINGS}"
+}
+
+function ask_domain() {
+  if confirm "Do you want to host TeslaMate on a public server?"; then
+    while :; do
+      prompt "Specify a domain name pointing to this server"
+      DOMAIN="$(normalize_domain "${REPLY}")"
+      [[ "${DOMAIN}" =~ $DOMAIN_RE ]] && break
+      style 1 "Invalid domain name"$'\n'
+    done
+  else
+    DOMAIN="localhost"
+    TUNNEL=""
+  fi
+}
+
+function ask_tunnel() {
+  if confirm "Do you want to use a Cloudflare tunnel instead of opening ports 80 and 443?"; then
+    style 3 "Create a tunnel in the Cloudflare dashboard (Zero Trust – Networks – Connectors) \
+and copy the token of the tunnel. Do not add a public hostname yet: you will add it \
+after the stack starts and the connector appears online."$'\n'
+    while :; do
+      prompt "Specify a token of the tunnel" -s
+      TUNNEL="${REPLY}"
+      [[ "${TUNNEL}" =~ (^|[[:space:]])(--token|install)[[:space:]]+([^[:space:]]+)$ ]] && TUNNEL="${BASH_REMATCH[3]}"
+      [[ "${TUNNEL}" =~ $TUNNEL_RE ]] && break
+      style 1 "Invalid tunnel token (paste only the token string)"$'\n'
+    done
+  else
+    TUNNEL=""
+  fi
+}
+
+function ask_totp() {
+  if confirm "Do you want to enable 2FA (TOTP)?"; then
+    TOTP="$(rand 32 'A-Z2-7')" || die "Failed to generate secrets"
+    test "${#TOTP}" -eq 32 || die "Failed to generate secrets"
+  else
+    TOTP=""
+  fi
+}
+
 function ready() {
   for _ in {1..120}; do
     docker compose --file "${SERVICES}" exec -T database pg_isready -h localhost -U teslamate &>/dev/null && return 0
@@ -117,82 +185,74 @@ docker compose version &>/dev/null || die "Docker Compose v2 is required"
 # Create the files with the secrets and the backups readable by their owner only
 umask 077
 
-# Generate a config if missing
+# Generate a config if missing, or review and optionally update an existing one
 if test ! -e "${SETTINGS}"; then
   if confirm "Is your Tesla for the Chinese market?"; then
-    API_HOST="https://owner-api.vn.cloud.tesla.cn"
-    WSS_HOST="wss://streaming.vn.cloud.tesla.cn"
+    TESLA_API_HOST="https://owner-api.vn.cloud.tesla.cn"
+    TESLA_WSS_HOST="wss://streaming.vn.cloud.tesla.cn"
   else
-    API_HOST="https://owner-api.teslamotors.com"
-    WSS_HOST="wss://streaming.vn.teslamotors.com"
+    TESLA_API_HOST="https://owner-api.teslamotors.com"
+    TESLA_WSS_HOST="wss://streaming.vn.teslamotors.com"
   fi
-  if confirm "Do you want to host TeslaMate on a public server?"; then
-    while :; do
-      prompt "Specify a domain name pointing to this server"
-      DOMAIN="$(normalize_domain "${REPLY}")"
-      [[ "${DOMAIN}" =~ $DOMAIN_RE ]] && break
-      style 1 "Invalid domain name"$'\n'
-    done
-    if confirm "Do you want to use a Cloudflare tunnel instead of opening ports 80 and 443?"; then
-      style 3 "Create a tunnel in the Cloudflare dashboard (Zero Trust – Networks – Connectors), \
-add a public hostname with your domain pointing to the service \"http://caddy:80\", \
-and copy the token of the tunnel"$'\n'
-      while :; do
-        prompt "Specify a token of the tunnel" -s
-        TUNNEL="${REPLY}"
-        [[ "${TUNNEL}" =~ (^|[[:space:]])(--token|install)[[:space:]]+([^[:space:]]+)$ ]] && TUNNEL="${BASH_REMATCH[3]}"
-        [[ "${TUNNEL}" =~ $TUNNEL_RE ]] && break
-        style 1 "Invalid tunnel token (paste only the token string)"$'\n'
-      done
-    fi
-  else
-    DOMAIN="localhost"
-  fi
-  if confirm "Do you want to enable 2FA (TOTP)?"; then
-    TOTP="$(rand 32 'A-Z2-7')" || die "Failed to generate secrets"
-    test "${#TOTP}" -eq 32 || die "Failed to generate secrets"
-  fi
+  TIMEZONE="Europe/Minsk"
+  TUNNEL=""
+  TOTP=""
+  ask_domain
+  test "${DOMAIN}" = "localhost" || ask_tunnel
+  ask_totp
   ENCRYPTION_SECRET="$(rand 50)" || die "Failed to generate secrets"
   DATABASE_PASSWORD="$(rand 50)" || die "Failed to generate secrets"
   test "${#ENCRYPTION_SECRET}" -eq 50 && test "${#DATABASE_PASSWORD}" -eq 50 || die "Failed to generate secrets"
-  cat >"${SETTINGS}.part" <<EOL
-# Following settings can be changed:
-TIMEZONE=Europe/Minsk
-DOMAIN=${DOMAIN}
-# A token of a Cloudflare tunnel, when it is empty the ports 80 and 443 are published:
-TUNNEL=${TUNNEL-}
-# A Base32 TOTP secret (>= 128 bits), when it is empty 2FA is disabled:
-TOTP=${TOTP-}
+  write_settings
+else
+  # Read the config, configs generated earlier have no tunnel or totp
+  source "${SETTINGS}"
+  TIMEZONE="$(trim "${TIMEZONE-}")"
+  TIMEZONE="${TIMEZONE:-Europe/Minsk}"
+  DOMAIN="$(normalize_domain "${DOMAIN-}")"
+  TUNNEL="$(trim "${TUNNEL-}")"
+  TOTP="$(printf '%s' "$(trim "${TOTP-}")" | LC_ALL=C tr '[:lower:]' '[:upper:]' | tr -d ' \t-')"
+  while [[ "${TOTP}" == *= ]]; do TOTP="${TOTP%=}"; done
+  TESLA_API_HOST="$(trim "${TESLA_API_HOST-}")"
+  TESLA_API_HOST="${TESLA_API_HOST:-https://owner-api.teslamotors.com}"
+  TESLA_WSS_HOST="$(trim "${TESLA_WSS_HOST-}")"
+  TESLA_WSS_HOST="${TESLA_WSS_HOST:-wss://streaming.vn.teslamotors.com}"
 
-# Changing following settings can damage the stack:
-TESLA_API_HOST=${API_HOST}
-TESLA_WSS_HOST=${WSS_HOST}
-ENCRYPTION_SECRET=${ENCRYPTION_SECRET}
-DATABASE_PASSWORD=${DATABASE_PASSWORD}
-EOL
-  mv "${SETTINGS}.part" "${SETTINGS}"
+  # Validate settings before prompting or modifying stack files
+  test "${DOMAIN}" = "localhost" || [[ "${DOMAIN}" =~ $DOMAIN_RE ]] || die "Invalid DOMAIN in ${SETTINGS}"
+  test -z "${TUNNEL}" || test "${DOMAIN}" != "localhost" || die "Cloudflare tunnel cannot be used with localhost"
+  test -z "${TUNNEL}" || [[ "${TUNNEL}" =~ $TUNNEL_RE ]] || die "Invalid TUNNEL in ${SETTINGS}"
+  if test -n "${TOTP}"; then
+    [[ "${TOTP}" =~ $TOTP_RE ]] && test $(( ${#TOTP} % 8 )) -ne 1 && test $(( ${#TOTP} % 8 )) -ne 3 && test $(( ${#TOTP} % 8 )) -ne 6 \
+      || die "Invalid TOTP in ${SETTINGS} (must be Base32, at least 128 bits)"
+  fi
+  test -n "${ENCRYPTION_SECRET-}" && test -n "${DATABASE_PASSWORD-}" || die "Missing ENCRYPTION_SECRET or DATABASE_PASSWORD in ${SETTINGS}"
 
-# Read the config, configs generated earlier have no tunnel or totp
-fi; source "${SETTINGS}"
-TIMEZONE="${TIMEZONE:-Europe/Minsk}"
-DOMAIN="$(normalize_domain "${DOMAIN-}")"
-TUNNEL="$(trim "${TUNNEL-}")"
-TOTP="$(printf '%s' "$(trim "${TOTP-}")" | LC_ALL=C tr '[:lower:]' '[:upper:]' | tr -d ' \t-')"
-while [[ "${TOTP}" == *= ]]; do TOTP="${TOTP%=}"; done
-TESLA_API_HOST="$(trim "${TESLA_API_HOST-}")"
-TESLA_API_HOST="${TESLA_API_HOST:-https://owner-api.teslamotors.com}"
-TESLA_WSS_HOST="$(trim "${TESLA_WSS_HOST-}")"
-TESLA_WSS_HOST="${TESLA_WSS_HOST:-wss://streaming.vn.teslamotors.com}"
-
-# Validate settings before modifying stack files
-test "${DOMAIN}" = "localhost" || [[ "${DOMAIN}" =~ $DOMAIN_RE ]] || die "Invalid DOMAIN in ${SETTINGS}"
-test -z "${TUNNEL}" || test "${DOMAIN}" != "localhost" || die "Cloudflare tunnel cannot be used with localhost"
-test -z "${TUNNEL}" || [[ "${TUNNEL}" =~ $TUNNEL_RE ]] || die "Invalid TUNNEL in ${SETTINGS}"
-if test -n "${TOTP}"; then
-  [[ "${TOTP}" =~ $TOTP_RE ]] && test $(( ${#TOTP} % 8 )) -ne 1 && test $(( ${#TOTP} % 8 )) -ne 3 && test $(( ${#TOTP} % 8 )) -ne 6 \
-    || die "Invalid TOTP in ${SETTINGS} (must be Base32, at least 128 bits)"
+  ACCESS_DESC="ports 80 and 443"
+  test -z "${TUNNEL}" || ACCESS_DESC="Cloudflare tunnel"
+  TOTP_DESC="disabled"
+  test -z "${TOTP}" || TOTP_DESC="enabled"
+  style 3 "Current settings:
+– domain: ${DOMAIN}
+– access: ${ACCESS_DESC}
+– 2FA (TOTP): ${TOTP_DESC}"$'\n'
+  if ! confirm "Keep these settings?"; then
+    confirm "Keep domain \"${DOMAIN}\"?" || ask_domain
+    if test "${DOMAIN}" != "localhost"; then
+      if test -n "${TUNNEL}"; then
+        confirm "Keep current Cloudflare tunnel?" || ask_tunnel
+      else
+        ask_tunnel
+      fi
+    fi
+    if test -n "${TOTP}"; then
+      confirm "Keep current 2FA (TOTP)?" || ask_totp
+    else
+      ask_totp
+    fi
+    write_settings
+  fi
 fi
-test -n "${ENCRYPTION_SECRET-}" && test -n "${DATABASE_PASSWORD-}" || die "Missing ENCRYPTION_SECRET or DATABASE_PASSWORD in ${SETTINGS}"
 
 # Fail fast if an invalid or empty backup path was placed manually
 if { test -e "${DATABASE}" || test -L "${DATABASE}"; } && { test ! -f "${DATABASE}" || test ! -s "${DATABASE}"; }; then
@@ -232,7 +292,8 @@ services:${TUNNEL:+
     <<: *logging
     command: tunnel --no-autoupdate run
     environment:
-      - $(yaml_env TUNNEL_TOKEN "${TUNNEL}")}
+      - $(yaml_env TUNNEL_TOKEN "${TUNNEL}")
+      - TUNNEL_POST_QUANTUM=true}
   caddy:
     image: ${LOCK}
     restart: always
@@ -380,7 +441,10 @@ docker image prune --force || true
 style 2 "
 Save the following credentials, they will be used to log in to TeslaMate:
 – a password \"${PASSWORD}\" (was generated automatically)${TOTP:+,
-– a 2FA (TOTP) secret \"${TOTP}\"}.
+– a 2FA (TOTP) secret \"${TOTP}\"}.${TUNNEL:+
+
+In the Cloudflare dashboard, wait for the connector to appear online, then add (or check) \
+a public hostname for \"${DOMAIN}\" pointing to the service \"http://caddy:80\" (HTTP).}
 
 If it is a fresh installation, do the following additional steps:
 1. Go to https://${DOMAIN}/ with your browser, log in with the password \
@@ -389,10 +453,7 @@ a refresh token generated with \"Auth app for Tesla\" or \"Tesla Auth\" \
 (https://docs.teslamate.org/docs/faq/#how-to-generate-your-own-tokens), and click \"Sign in\".
 2. Go to https://${DOMAIN}/settings with your browser and specify URLs:
 – \"https://${DOMAIN}\" as URL for the web app,
-– \"https://${DOMAIN}/grafana\" as URL for the dashboards.${TUNNEL:+
-
-Check in the Cloudflare dashboard that the tunnel is healthy and its public hostname \
-\"${DOMAIN}\" points to the service \"http://caddy:80\".}
+– \"https://${DOMAIN}/grafana\" as URL for the dashboards.
 
 Enjoy using TeslaMate!
 "
