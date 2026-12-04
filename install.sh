@@ -9,6 +9,7 @@ POSTGRES=18
 LOCK="ghcr.io/no-such/lock:latest"
 DOMAIN_RE='^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,}|xn--[a-z0-9-]*[a-z0-9])$'
 TUNNEL_RE='^[A-Za-z0-9][A-Za-z0-9._+/=-]*$'
+HASH_RE='^\$(argon2id|2[aby])\$[A-Za-z0-9$=,./+_-]+$'
 TOTP_RE='^[A-Z2-7]{26,}$'
 
 ORIG_STTY=""
@@ -113,6 +114,8 @@ TIMEZONE=$(env_val "${TIMEZONE}")
 DOMAIN=$(env_val "${DOMAIN}")
 # A token of a Cloudflare tunnel, when it is empty the ports 80 and 443 are published:
 TUNNEL=$(env_val "${TUNNEL}")
+# A password hash (Argon2id/bcrypt), when it is empty a new password is generated:
+PASSWORD_HASH=$(env_val "${PASSWORD_HASH}")
 # A Base32 TOTP secret (>= 128 bits), when it is empty 2FA is disabled:
 TOTP=$(env_val "${TOTP}")
 
@@ -157,9 +160,10 @@ after the stack starts and the connector appears online."$'\n'
 }
 
 function ask_totp() {
-  if confirm "Do you want to enable 2FA (TOTP)?"; then
+  if confirm "${1:-Do you want to enable 2FA (TOTP)?}"; then
     TOTP="$(rand 32 'A-Z2-7')" || die "Failed to generate secrets"
     test "${#TOTP}" -eq 32 || die "Failed to generate secrets"
+    TOTP_CHANGED=1
   else
     TOTP=""
   fi
@@ -186,6 +190,9 @@ docker compose version &>/dev/null || die "Docker Compose v2 is required"
 umask 077
 
 # Generate a config if missing, or review and optionally update an existing one
+PASSWORD=""
+PASSWORD_HASH=""
+TOTP_CHANGED=0
 if test ! -e "${SETTINGS}"; then
   if confirm "Is your Tesla for the Chinese market?"; then
     TESLA_API_HOST="https://owner-api.vn.cloud.tesla.cn"
@@ -205,12 +212,13 @@ if test ! -e "${SETTINGS}"; then
   test "${#ENCRYPTION_SECRET}" -eq 50 && test "${#DATABASE_PASSWORD}" -eq 50 || die "Failed to generate secrets"
   write_settings
 else
-  # Read the config, configs generated earlier have no tunnel or totp
+  # Read the config, configs generated earlier have no tunnel, password hash or totp
   source "${SETTINGS}"
   TIMEZONE="$(trim "${TIMEZONE-}")"
   TIMEZONE="${TIMEZONE:-Europe/Minsk}"
   DOMAIN="$(normalize_domain "${DOMAIN-}")"
   TUNNEL="$(trim "${TUNNEL-}")"
+  PASSWORD_HASH="$(trim "${PASSWORD_HASH-}")"
   TOTP="$(printf '%s' "$(trim "${TOTP-}")" | LC_ALL=C tr '[:lower:]' '[:upper:]' | tr -d ' \t-')"
   while [[ "${TOTP}" == *= ]]; do TOTP="${TOTP%=}"; done
   TESLA_API_HOST="$(trim "${TESLA_API_HOST-}")"
@@ -222,19 +230,34 @@ else
   test "${DOMAIN}" = "localhost" || [[ "${DOMAIN}" =~ $DOMAIN_RE ]] || die "Invalid DOMAIN in ${SETTINGS}"
   test -z "${TUNNEL}" || test "${DOMAIN}" != "localhost" || die "Cloudflare tunnel cannot be used with localhost"
   test -z "${TUNNEL}" || [[ "${TUNNEL}" =~ $TUNNEL_RE ]] || die "Invalid TUNNEL in ${SETTINGS}"
+  test -z "${PASSWORD_HASH}" || [[ "${PASSWORD_HASH}" =~ $HASH_RE ]] || die "Invalid PASSWORD_HASH in ${SETTINGS}"
   if test -n "${TOTP}"; then
     [[ "${TOTP}" =~ $TOTP_RE ]] && test $(( ${#TOTP} % 8 )) -ne 1 && test $(( ${#TOTP} % 8 )) -ne 3 && test $(( ${#TOTP} % 8 )) -ne 6 \
       || die "Invalid TOTP in ${SETTINGS} (must be Base32, at least 128 bits)"
   fi
   test -n "${ENCRYPTION_SECRET-}" && test -n "${DATABASE_PASSWORD-}" || die "Missing ENCRYPTION_SECRET or DATABASE_PASSWORD in ${SETTINGS}"
 
+  # Preserve an existing lock password hash from Caddyfile when upgrading from a config without PASSWORD_HASH
+  SAVE_SETTINGS=0
+  if test -z "${PASSWORD_HASH}" && test -e "${SERVICES}"; then
+    EXISTING_HASH="$(docker compose --file "${SERVICES}" run --rm -T --no-deps --entrypoint cat caddy /etc/caddy/Caddyfile 2>/dev/null \
+      | awk '/^[[:space:]]*lock[[:space:]]*[{]/{f=1; next} f && /^[[:space:]]*password[[:space:]]+/{print $2; exit} f && /[}]/{f=0}' || true)"
+    if [[ "${EXISTING_HASH}" =~ $HASH_RE ]]; then
+      PASSWORD_HASH="${EXISTING_HASH}"
+      SAVE_SETTINGS=1
+    fi
+  fi
+
   ACCESS_DESC="ports 80 and 443"
   test -z "${TUNNEL}" || ACCESS_DESC="Cloudflare tunnel"
+  PASS_DESC="will be generated"
+  test -z "${PASSWORD_HASH}" || PASS_DESC="saved"
   TOTP_DESC="disabled"
   test -z "${TOTP}" || TOTP_DESC="enabled"
   style 3 "Current settings:
 – domain: ${DOMAIN}
 – access: ${ACCESS_DESC}
+– password: ${PASS_DESC}
 – 2FA (TOTP): ${TOTP_DESC}"$'\n'
   if ! confirm "Keep these settings?"; then
     confirm "Keep domain \"${DOMAIN}\"?" || ask_domain
@@ -245,13 +268,17 @@ else
         ask_tunnel
       fi
     fi
+    if test -n "${PASSWORD_HASH}"; then
+      confirm "Keep current password (answer N to regenerate)?" || PASSWORD_HASH=""
+    fi
     if test -n "${TOTP}"; then
-      confirm "Keep current 2FA (TOTP)?" || ask_totp
+      confirm "Keep current 2FA (TOTP)?" || ask_totp "Do you want to generate a new 2FA (TOTP) secret?"
     else
       ask_totp
     fi
-    write_settings
+    SAVE_SETTINGS=1
   fi
+  test "${SAVE_SETTINGS}" -eq 0 || write_settings
 fi
 
 # Fail fast if an invalid or empty backup path was placed manually
@@ -362,9 +389,14 @@ test ! -e "${DATABASE}" || chmod 600 "${DATABASE}"
 # Update the stack
 docker compose --file "${SERVICES}" pull
 
-# Generate a password and an Argon2id password hash
-PASSWORD="$(rand 30)" || die "Failed to generate secrets"
-HASH="$(printf '%s\n' "${PASSWORD}" | docker run --rm --interactive "${LOCK}" caddy hash-password --algorithm argon2id)"
+# Generate a password and an Argon2id password hash if needed
+if test -z "${PASSWORD_HASH}"; then
+  PASSWORD="$(rand 30)" || die "Failed to generate secrets"
+  PASSWORD_HASH="$(printf '%s\n' "${PASSWORD}" | docker run --rm --interactive "${LOCK}" caddy hash-password --algorithm argon2id)"
+  [[ "${PASSWORD_HASH}" =~ $HASH_RE ]] || die "Failed to hash password"
+  write_settings
+  chmod 600 "${SETTINGS}"
+fi
 
 # Prepare optional Caddy blocks for Cloudflare tunnel and HSTS
 CADDY_GLOBAL=""
@@ -385,7 +417,7 @@ test "${DOMAIN}" = "localhost" || HSTS=$'\n    Strict-Transport-Security "max-ag
 docker compose --file "${SERVICES}" run --rm -T --no-deps caddy sh -c "umask 077 && cat > /etc/caddy/Caddyfile && chmod 600 /etc/caddy/Caddyfile" <<EOL
 ${CADDY_GLOBAL}${TUNNEL:+http://}${DOMAIN} {
   lock {
-    password ${HASH}${TOTP:+
+    password ${PASSWORD_HASH}${TOTP:+
     totp ${TOTP}}
     title TeslaMate
   }
@@ -438,10 +470,22 @@ docker compose --file "${SERVICES}" up --detach
 docker image prune --force || true
 
 # Show next instructions
+CREDS=""
+test -z "${PASSWORD}" || CREDS+=$'\n'"– a password \"${PASSWORD}\" (was generated automatically)"
+if test "${TOTP_CHANGED}" -eq 1 && test -n "${TOTP}"; then
+  test -z "${CREDS}" || CREDS+=","
+  CREDS+=$'\n'"– a 2FA (TOTP) secret \"${TOTP}\""
+fi
+if test -n "${CREDS}"; then
+  CREDS="Save the following credentials, they will be used to log in to TeslaMate:${CREDS}."
+elif test -n "${TOTP}"; then
+  CREDS="Your existing password and 2FA (TOTP) were kept unchanged."
+else
+  CREDS="Your existing password was kept unchanged."
+fi
+
 style 2 "
-Save the following credentials, they will be used to log in to TeslaMate:
-– a password \"${PASSWORD}\" (was generated automatically)${TOTP:+,
-– a 2FA (TOTP) secret \"${TOTP}\"}.${TUNNEL:+
+${CREDS}${TUNNEL:+
 
 In the Cloudflare dashboard, wait for the connector to appear online, then add (or check) \
 a public hostname for \"${DOMAIN}\" pointing to the service \"http://caddy:80\" (HTTP).}

@@ -73,13 +73,14 @@ certificate authorities.
 
 ## Maintenance
 
-If you want to upgrade the stack or forgot the password, just re-configure the stack (step 5 of the installation
-instructions) and confirm the current settings. To change the domain name, switch between ports 80/443 and a Cloudflare
-tunnel (or update the tunnel token), or enable/disable/rotate 2FA, either answer "N" to "Keep these settings?" during
-re-configuration or edit "settings.env" directly (for example to also change `TIMEZONE`) and re-configure the stack.
-Interactive changes are saved back to "settings.env" without resetting `ENCRYPTION_SECRET` or `DATABASE_PASSWORD`. Note
-that re-configuring the stack always generates a new password and invalidates existing sessions, so log in again in the
-browser tabs which were opened before it.
+If you want to upgrade the stack, just re-configure it (step 5 of the installation instructions) and confirm "Keep these
+settings?" — your existing password, 2FA secret, and active browser sessions will be preserved. If you forgot the
+password, want to rotate the password or 2FA secret, change the domain name, or switch between ports 80/443 and a
+Cloudflare tunnel (or update its token), answer "N" to "Keep these settings?" during re-configuration (or edit
+"settings.env" directly, for example to also change `TIMEZONE` or clear `PASSWORD_HASH=`) and re-configure the stack.
+Interactive changes are saved back to "settings.env" without resetting `ENCRYPTION_SECRET` or `DATABASE_PASSWORD`.
+Regenerating the password or changing 2FA invalidates existing browser sessions, so log in again in tabs opened before
+the change.
 
 If you want to provide your own 2FA secret, put a Base32 TOTP secret (at least 128 bits, for example generated with
 `openssl rand -base64 96 | tr -dc 'A-Z2-7' | head -c 32`) into the setting named "TOTP" or leave it empty to disable
